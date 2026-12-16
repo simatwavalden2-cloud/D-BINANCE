@@ -108,7 +108,7 @@
 </main>
 
 <div id="overlay" class="overlay hidden">
-  <div class="modal" role="dialog" aria-modal="true">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <button class="close" id="closeModal" aria-label="Close">&times;</button>
     <div class="tabs">
       <button class="tab active" id="tabLogin" type="button">Log in</button>
@@ -142,15 +142,22 @@ const $ = (id) => document.getElementById(id);
 let mode = "login"; // "login" | "signup"
 
 /* ---------- Modal ---------- */
+let returnFocusTo = null;
+const isModalOpen = () => !$("overlay").classList.contains("hidden");
 function openModal(m) {
+  returnFocusTo = document.activeElement;
   setMode(m);
   $("overlay").classList.remove("hidden");
-  $("msg").classList.add("hidden");
   $("email").focus();
 }
-function closeModal() { $("overlay").classList.add("hidden"); }
+function closeModal() {
+  if (!isModalOpen()) return;
+  $("overlay").classList.add("hidden");
+  if (returnFocusTo && document.contains(returnFocusTo) && returnFocusTo.offsetParent) returnFocusTo.focus();
+}
 function setMode(m) {
   mode = m;
+  $("msg").classList.add("hidden");
   const signup = m === "signup";
   $("tabLogin").classList.toggle("active", !signup);
   $("tabSignup").classList.toggle("active", signup);
@@ -171,7 +178,16 @@ $("closeModal").onclick = closeModal;
 $("tabLogin").onclick = () => setMode("login");
 $("tabSignup").onclick = () => setMode("signup");
 $("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) closeModal(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+document.addEventListener("keydown", (e) => {
+  if (!isModalOpen()) return;
+  if (e.key === "Escape") return closeModal();
+  if (e.key !== "Tab") return;
+  const focusable = [...document.querySelectorAll(".modal button, .modal input")].filter((el) => !el.disabled);
+  const first = focusable[0], last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  else if (!document.activeElement.closest(".modal")) { e.preventDefault(); first.focus(); }
+});
 
 /* ---------- Auth ---------- */
 $("authForm").addEventListener("submit", async (e) => {
@@ -180,11 +196,18 @@ $("authForm").addEventListener("submit", async (e) => {
 
   const email = $("email").value.trim();
   const password = $("password").value;
+  const submitLabel = $("submitBtn").textContent;
   $("submitBtn").disabled = true;
+  $("submitBtn").textContent = "Please wait…";
+  $("msg").classList.add("hidden");
 
   try {
     if (mode === "signup") {
-      const { data, error } = await sb.auth.signUp({ email, password });
+      const { data, error } = await sb.auth.signUp({
+        email,
+        password,
+        options: { emailRedirectTo: location.origin + location.pathname },
+      });
       if (error) throw error;
       if (data.session) {
         closeModal();
@@ -200,6 +223,7 @@ $("authForm").addEventListener("submit", async (e) => {
     showMsg(err.message || "Something went wrong. Try again.", "error");
   } finally {
     $("submitBtn").disabled = false;
+    $("submitBtn").textContent = submitLabel;
   }
 });
 
@@ -268,10 +292,23 @@ function update(d) {
   row.querySelector(".lo").textContent = fmt(parseFloat(d.l));
 }
 
-let ws, retry = 0;
+// Seed every row immediately; miniTicker only pushes a pair once it trades.
+// binance.vision hosts are Binance's market-data-only endpoints and are not region-restricted like binance.com.
+const symbolsParam = encodeURIComponent(JSON.stringify(PAIRS.map((p) => p + "USDT")));
+fetch("https://data-api.binance.vision/api/v3/ticker/24hr?symbols=" + symbolsParam)
+  .then((r) => (r.ok ? r.json() : []))
+  .then((list) => list.forEach((t) => {
+    if (lastPrice[t.symbol.replace("USDT", "")] === undefined) {
+      update({ s: t.symbol, c: t.lastPrice, o: t.openPrice, h: t.highPrice, l: t.lowPrice });
+    }
+  }))
+  .catch(() => {});
+
+const STREAM_HOSTS = ["wss://data-stream.binance.vision/stream", "wss://stream.binance.com:9443/stream"];
+let ws, retry = 0, attempt = 0;
 function connect() {
   const streams = PAIRS.map((p) => p.toLowerCase() + "usdt@miniTicker").join("/");
-  ws = new WebSocket("wss://stream.binance.com:9443/stream?streams=" + streams);
+  ws = new WebSocket(STREAM_HOSTS[attempt++ % STREAM_HOSTS.length] + "?streams=" + streams);
 
   ws.onopen = () => {
     retry = 0;
